@@ -1,0 +1,498 @@
+// ============================================================
+//  RNR LEAD AUTO-SHUFFLE SYSTEM — MANUAL SWEEP ONLY
+//  v3: Chunk-safe + crash-proof locking
+//  - Heartbeat lock: stale locks auto-expire after 10 min
+//  - fetchAllForUser is time-bounded (no more silent GAS kills)
+//  - LockService prevents overlapping executions
+//  - Trigger creation failures roll back state
+// ============================================================
+
+// ─── CONSTANTS ───────────────────────────────────────────────────────────────
+
+const WEBHOOK      = "https://phoenix.bitrix24.in/rest/110/tken/"; // ⚠️ PUT YOUR BITRIX24 WEBHOOK URL HERE
+const RNR_STATUS   = "4";
+const MAX_MS       = 240000;        // 4 min work budget — stop before GAS 6min kill
+const LOCK_TTL_MS  = 10 * 60 * 1000; // Lock considered stale after 10 min of no heartbeat
+const ADMIN_EMAILS = ["pranav.phoenixedu@gmail.com"];
+const BATCH_EMAIL  = ["pranav.phoenixedu@gmail.com"];
+
+
+// ─── SCRIPT PROPERTIES KEYS ──────────────────────────────────────────────────
+
+const P = {
+  S_CURSOR:      "S_CURSOR",
+  S_MEMBERS:     "S_MEMBERS",
+  S_SENT:        "S_SENT",
+  S_KEPT:        "S_KEPT",
+  S_BUCKET_ID:   "S_BUCKET_ID",
+  S_BUCKET_NAME: "S_BUCKET_NAME",
+  S_LEADS_QUEUE: "S_LEADS_QUEUE",
+  S_STATS:       "S_STATS",
+  S_BATCH:       "S_BATCH",
+  S_HEARTBEAT:   "S_HEARTBEAT"   // last-alive timestamp, drives stale-lock detection
+};
+
+
+// ─── BITRIX24 API ─────────────────────────────────────────────────────────────
+
+function bGet(method, params) {
+  let url = WEBHOOK + method;
+  if (params) {
+    url += "?" + Object.entries(params)
+      .map(([k,v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
+  }
+  return JSON.parse(UrlFetchApp.fetch(url, { muteHttpExceptions: true }).getContentText());
+}
+
+function bPost(method, payload) {
+  return JSON.parse(UrlFetchApp.fetch(WEBHOOK + method, {
+    method: "post", contentType: "application/json",
+    payload: JSON.stringify(payload), muteHttpExceptions: true
+  }).getContentText());
+}
+
+/**
+ * Fetch all RNR leads for one user, but respect a hard deadline.
+ * Throws "TIME_BUDGET" if the deadline is hit — caller saves state and reschedules.
+ */
+function fetchAllForUser(statusId, userId, deadline) {
+  const leads = [];
+  let start = 0;
+  while (true) {
+    if (deadline && Date.now() > deadline) throw new Error("TIME_BUDGET");
+
+    const payload = {
+      filter: { STATUS_ID: statusId, ASSIGNED_BY_ID: parseInt(userId) },
+      select: ["ID", "DATE_CREATE", "ASSIGNED_BY_ID"],
+      start:  start,
+      order:  { DATE_CREATE: "DESC" }
+    };
+    const data = bPost("crm.lead.list", payload);
+
+    if (data.error) throw new Error("Bitrix error: " + (data.error_description || data.error));
+
+    const results = data.result || [];
+    results.forEach(l => leads.push(l));
+    if (!data.next || !results.length) break;
+    start = data.next;
+    Utilities.sleep(450);
+  }
+  return leads;
+}
+
+
+// ─── SHEET HELPERS ────────────────────────────────────────────────────────────
+
+function ss()    { return SpreadsheetApp.getActiveSpreadsheet(); }
+function tz()    { return Session.getScriptTimeZone(); }
+function fmt(d,f){ return Utilities.formatDate(new Date(d), tz(), f); }
+function fmtD()  { return fmt(new Date(), "dd/MM/yyyy"); }
+
+function props() { return PropertiesService.getScriptProperties(); }
+
+function popup(msg) {
+  try {
+    SpreadsheetApp.getActiveSpreadsheet().toast(msg, "RNR Sweep", 7);
+  } catch(e) { Logger.log("Toast failed: " + e.message); }
+}
+
+function getRNRKeep() {
+  try {
+    const data = ss().getSheetByName("Config").getDataRange().getValues();
+    for (const r of data)
+      if (r[0].toString().toLowerCase().includes("keep")) return parseInt(r[1]) || 50;
+  } catch(e) {}
+  return 50;
+}
+
+
+// ─── TEAM MEMBERS ─────────────────────────────────────────────────────────────
+
+function readTeam() {
+  const sh = ss().getSheetByName("Team Members");
+  if (!sh) throw new Error("Team Members sheet not found.");
+  const data   = sh.getDataRange().getValues();
+  const header = data[0].map(h => h.toString().trim());
+  const iName  = header.indexOf("Name");
+  const iId    = header.indexOf("Bitrix24 User ID");
+  const iRole  = header.indexOf("Role");
+
+  if ([iName, iId, iRole].some(i => i === -1))
+    throw new Error("Team Members missing core columns: Name | Bitrix24 User ID | Role");
+
+  const counsellors = [];
+  let   bucket      = null;
+
+  for (let i = 1; i < data.length; i++) {
+    const row    = data[i];
+    const name   = (row[iName]  || "").toString().trim();
+    const userId = row[iId] ? parseInt(row[iId]) : null;
+    const role   = (row[iRole]  || "counsellor").toString().trim().toLowerCase();
+
+    if (!name || !userId) continue;
+    if (role === "bucket") { bucket = { name, userId }; continue; }
+
+    counsellors.push({ name, userId });
+  }
+  return { counsellors, bucket };
+}
+
+
+// ─── LOCK / HEARTBEAT ────────────────────────────────────────────────────────
+
+function _heartbeat(pr) {
+  pr.setProperty(P.S_HEARTBEAT, Date.now().toString());
+}
+
+function _isSweepActive(pr) {
+  if (!pr.getProperty(P.S_CURSOR)) return false;
+  const last = parseInt(pr.getProperty(P.S_HEARTBEAT) || "0");
+  return (Date.now() - last) < LOCK_TTL_MS; // stale heartbeat = dead sweep
+}
+
+
+// ═══════════════════════════════════════════════════════════
+//  MANUAL SWEEP ENGINE (CHUNK-SAFE, CRASH-PROOF)
+// ═══════════════════════════════════════════════════════════
+
+function runManualSweep() {
+  if (!WEBHOOK) { popup("❌ WEBHOOK constant is empty. Set it before running."); return; }
+
+  const pr = props();
+
+  if (_isSweepActive(pr)) {
+    popup("⚠️ A sweep is already running in the background. Please wait.\n\nIf stuck, use 🔁 Reset Stuck Sweep.");
+    return;
+  }
+
+  // Stale/orphaned lock from a crashed run — clear it automatically
+  if (pr.getProperty(P.S_CURSOR)) {
+    Logger.log("Stale sweep lock detected (no heartbeat for >10 min). Auto-clearing.");
+    _clearAllState(pr);
+  }
+
+  // -- Setup Phase --
+  let team;
+  try { team = readTeam(); } catch(e) { popup("❌ " + e.message); return; }
+
+  if (!team.bucket) {
+    popup("❌ No 'bucket' role found in Team Members sheet.");
+    return;
+  }
+
+  const members = team.counsellors.map(m => ({ name: m.name, userId: m.userId }));
+
+  pr.setProperty(P.S_MEMBERS,     JSON.stringify(members));
+  pr.setProperty(P.S_CURSOR,      "0");
+  pr.setProperty(P.S_SENT,        "0");
+  pr.setProperty(P.S_KEPT,        "0");
+  pr.setProperty(P.S_BUCKET_ID,   team.bucket.userId.toString());
+  pr.setProperty(P.S_BUCKET_NAME, team.bucket.name);
+  pr.setProperty(P.S_BATCH,       "1");
+  pr.setProperty(P.S_STATS,       JSON.stringify([]));
+  _heartbeat(pr);
+
+  // If we can't schedule the background job, roll back — never leave a lock with no worker
+  try {
+    _scheduleContinuation("continueSweep");
+  } catch(e) {
+    _clearAllState(pr);
+    popup("❌ Could not schedule background job: " + e.message);
+    return;
+  }
+
+  popup("▶ Sweep started!\n\nProcessing " + members.length + " team members.\n\nRunning in background. You will get an email when it finishes.");
+}
+
+function continueSweep() {
+  _clearTrigger("continueSweep");
+  _executeSweepBatch();
+}
+
+function _executeSweepBatch() {
+  // Prevent two executions overlapping (delayed trigger + manual retry, etc.)
+  const scriptLock = LockService.getScriptLock();
+  if (!scriptLock.tryLock(5000)) {
+    Logger.log("Another sweep execution holds the lock. Skipping this run.");
+    return;
+  }
+
+  const t0       = Date.now();
+  const deadline = t0 + MAX_MS;
+  const pr       = props();
+
+  let members    = JSON.parse(pr.getProperty(P.S_MEMBERS) || "[]");
+  let cursor     = parseInt(pr.getProperty(P.S_CURSOR) || "0");
+  let totalSent  = parseInt(pr.getProperty(P.S_SENT) || "0");
+  let totalKept  = parseInt(pr.getProperty(P.S_KEPT) || "0");
+  let bucketId   = parseInt(pr.getProperty(P.S_BUCKET_ID));
+  let bucketName = pr.getProperty(P.S_BUCKET_NAME);
+  let batchNum   = parseInt(pr.getProperty(P.S_BATCH) || "1");
+  let keepCount  = getRNRKeep();
+  let stats      = JSON.parse(pr.getProperty(P.S_STATS) || "[]");
+  let leadsQueue = JSON.parse(pr.getProperty(P.S_LEADS_QUEUE) || "null");
+
+  // If state is gone (e.g. reset mid-run), do nothing
+  if (!members.length || !bucketId) {
+    Logger.log("No sweep state found. Exiting.");
+    scriptLock.releaseLock();
+    return;
+  }
+
+  Logger.log(`[Batch ${batchNum}] Sweep running. Cursor: ${cursor}/${members.length}`);
+  _heartbeat(pr);
+
+  // Saves progress + schedules next batch. Single exit path for "out of time".
+  const pause = () => {
+    pr.setProperty(P.S_CURSOR, cursor.toString());
+    pr.setProperty(P.S_SENT,   totalSent.toString());
+    pr.setProperty(P.S_KEPT,   totalKept.toString());
+    pr.setProperty(P.S_STATS,  JSON.stringify(stats));
+    if (leadsQueue) pr.setProperty(P.S_LEADS_QUEUE, JSON.stringify(leadsQueue));
+    else            pr.deleteProperty(P.S_LEADS_QUEUE);
+    pr.setProperty(P.S_BATCH, (batchNum + 1).toString());
+    _heartbeat(pr);
+
+    sendBatchProgressEmail("Manual Sweep", batchNum, cursor, members.length);
+    _scheduleContinuation("continueSweep");
+    Logger.log(`Batch ${batchNum} paused at time budget. Resuming in ~30s.`);
+  };
+
+  try {
+    while (cursor < members.length) {
+
+      if (Date.now() > deadline) { pause(); scriptLock.releaseLock(); return; }
+
+      const member = members[cursor];
+
+      // Build queue for current member if we don't have one
+      if (!leadsQueue) {
+        Logger.log(`Fetching leads for ${member.name}...`);
+        let leads;
+        try {
+          leads = fetchAllForUser(RNR_STATUS, member.userId, deadline);
+        } catch(fe) {
+          if (fe.message === "TIME_BUDGET") {
+            // Fetch ran out of time mid-pagination. Nothing moved for this member yet,
+            // so discard the partial fetch and retry them fresh next batch.
+            leadsQueue = null;
+            pause();
+            scriptLock.releaseLock();
+            return;
+          }
+          throw fe; // real error → fatal handler below
+        }
+
+        let kept  = 0;
+        let queue = [];
+
+        if (leads.length <= keepCount) {
+          kept = leads.length;
+        } else {
+          leads.sort((a, b) => new Date(a.DATE_CREATE) - new Date(b.DATE_CREATE));
+          kept  = keepCount;
+          queue = leads.slice(keepCount).map(l => l.ID);
+        }
+
+        totalKept += kept;
+        leadsQueue = {
+          totalOriginal: leads.length,
+          kept: kept,
+          toMove: queue
+        };
+      }
+
+      // Drain the queue
+      while (leadsQueue.toMove.length > 0) {
+        if (Date.now() > deadline) { pause(); scriptLock.releaseLock(); return; }
+
+        const leadId = leadsQueue.toMove.shift();
+
+        try {
+          const res = bPost("crm.lead.update", {
+            id: parseInt(leadId),
+            fields: { ASSIGNED_BY_ID: bucketId }
+          });
+          if (res.result === true) totalSent++;
+          else Logger.log("Lead " + leadId + " not moved: " + JSON.stringify(res.error || res));
+        } catch(e) {
+          Logger.log("Failed to move lead " + leadId + ": " + e.message);
+        }
+
+        // Keep the heartbeat fresh during long queues
+        if (totalSent % 25 === 0) _heartbeat(pr);
+      }
+
+      // Queue fully drained → record stats, advance to next member
+      const movedCount = Math.max(0, leadsQueue.totalOriginal - leadsQueue.kept);
+      stats.push({ name: member.name, total: leadsQueue.totalOriginal, kept: leadsQueue.kept, moved: movedCount });
+
+      leadsQueue = null;
+      pr.deleteProperty(P.S_LEADS_QUEUE);
+      cursor++;
+      _heartbeat(pr);
+    }
+
+    // -- Job Finished --
+    _sweepFinish(pr, bucketName, totalSent, totalKept, stats);
+
+  } catch(e) {
+    Logger.log("Sweep Error: " + e.message);
+    _clearAllState(pr); // never leave a dead lock behind
+
+    ADMIN_EMAILS.forEach(to => {
+      try { MailApp.sendEmail({ to, subject: "❌ Sweep Error", body: e.message + "\n\n" + (e.stack||"") }); } catch(x) {}
+    });
+  } finally {
+    scriptLock.releaseLock();
+  }
+}
+
+function _sweepFinish(pr, bucketName, totalSent, totalKept, stats) {
+  _clearAllState(pr);
+  Logger.log("✅ Sweep completely finished.");
+  sendSweepEmail({ totalSent, totalKept, members: stats, bucketName });
+}
+
+
+// ─── STATE CLEANUP ───────────────────────────────────────────────────────────
+
+function _clearAllState(pr) {
+  Object.values(P).forEach(key => pr.deleteProperty(key));
+  _clearTrigger("continueSweep");
+}
+
+function resetSweepState() {
+  _clearAllState(props());
+  popup("✅ Sweep state cleared. You can now run a new sweep.");
+}
+
+
+// ─── BACKGROUND SCHEDULER ────────────────────────────────────────────────────
+
+function _scheduleContinuation(fnName) {
+  _clearTrigger(fnName);
+  ScriptApp.newTrigger(fnName).timeBased().after(30 * 1000).create();
+}
+
+function _clearTrigger(fnName) {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === fnName) ScriptApp.deleteTrigger(t);
+  });
+}
+
+
+// ─── EMAILS ──────────────────────────────────────────────────────────────────
+
+function sendBatchProgressEmail(jobName, batchNum, cursor, total) {
+  const pct = total > 0 ? Math.round((cursor / total) * 100) : 0;
+
+  const htmlBody = `
+  <div style="font-family:Arial,sans-serif;font-size:14px;color:#222;max-width:560px;margin:30px auto;border:1px solid #ddd;border-radius:8px;padding:20px;">
+    <h3 style="color:#e37400;margin-top:0;">⏳ ${jobName} — Batch ${batchNum} Complete</h3>
+    <p>The job exceeded the Google time limit and has automatically split into background batches. <strong>No action is needed.</strong></p>
+    <ul>
+      <li><b>Progress:</b> ${cursor} / ${total} users swept (${pct}%)</li>
+      <li><b>Next batch:</b> Automatically resuming in 30 seconds.</li>
+    </ul>
+  </div>`;
+
+  BATCH_EMAIL.forEach(to => {
+    try { MailApp.sendEmail({ to, subject: `[Batch ${batchNum}] Sweep running... (${pct}%)`, htmlBody }); } catch(e) {}
+  });
+}
+
+function sendSweepEmail(data) {
+  const dateStr = fmtD();
+  let memberRows = "";
+  (data.members||[]).forEach(m => {
+    const moved = m.moved||0;
+    const bgcolor = moved > 0 ? "#fff8e1" : "#f1f8e9";
+    memberRows += `
+      <tr style="background:${bgcolor}">
+        <td style="padding:9px 14px;border-bottom:1px solid #e8eaed">${m.name}</td>
+        <td style="padding:9px 14px;border-bottom:1px solid #e8eaed;text-align:center">${m.total||0}</td>
+        <td style="padding:9px 14px;border-bottom:1px solid #e8eaed;text-align:center">${m.kept||0}</td>
+        <td style="padding:9px 14px;border-bottom:1px solid #e8eaed;text-align:center;color:${moved>0?'#e65100':'#388e3c'}">${moved}</td>
+      </tr>`;
+  });
+
+  const htmlBody = `
+  <div style="font-family:Arial,sans-serif;font-size:14px;color:#222;max-width:620px;margin:30px auto;border-radius:10px;box-shadow:0 2px 8px rgba(0,0,0,0.08);">
+    <div style="background:linear-gradient(135deg,#e65100,#bf360c);padding:24px 32px;color:#fff;">
+      <h2 style="margin:0;">✅ Manual Sweep Complete</h2>
+      <p style="margin:5px 0 0 0;font-size:13px;color:#ffccbc;">${dateStr}</p>
+    </div>
+    <div style="padding:24px 32px;">
+      <p><b>${data.totalSent||0}</b> leads moved to <b>${data.bucketName}</b>.</p>
+      <p><b>${data.totalKept||0}</b> leads kept across <b>${data.members.length}</b> team members.</p>
+
+      <h4 style="color:#e65100;margin-top:20px;border-bottom:2px solid #fbe9e7;padding-bottom:6px;">📋 Per Person Detail</h4>
+      <table style="width:100%;border-collapse:collapse">
+        <thead><tr style="background:#fbe9e7">
+          <th style="padding:9px 14px;text-align:left;color:#e65100;">Counsellor</th>
+          <th style="padding:9px 14px;text-align:center;color:#e65100;">Total RNR</th>
+          <th style="padding:9px 14px;text-align:center;color:#e65100;">Kept</th>
+          <th style="padding:9px 14px;text-align:center;color:#e65100;">Moved</th>
+        </tr></thead>
+        <tbody>${memberRows}</tbody>
+      </table>
+    </div>
+  </div>`;
+
+  ADMIN_EMAILS.forEach(to => {
+    try { MailApp.sendEmail({ to, subject: `✅ Sweep Done — Moved ${data.totalSent||0} leads`, htmlBody }); } catch(e) {}
+  });
+}
+
+
+// ─── MENU ────────────────────────────────────────────────────────────────────
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu("🔄 RNR Shuffle")
+    .addItem("▶ Run Manual Sweep",    "runManualSweep")
+    .addSeparator()
+    .addItem("🔍 Run Diagnosis",      "runDiagnosis")
+    .addSeparator()
+    .addItem("🔁 Reset Stuck Sweep",  "resetSweepState")
+    .addToUi();
+}
+
+function runDiagnosis() {
+  if (!WEBHOOK) { popup("❌ WEBHOOK constant is empty. Set it before running."); return; }
+
+  let report = "🔍 DIAGNOSIS REPORT\n====================\n\n";
+  let team;
+  try {
+    team = readTeam();
+    report += `✅ Team Members read OK\n`;
+    report += `   Counsellors found : ${team.counsellors.length}\n`;
+    report += `   Bucket found      : ${team.bucket ? team.bucket.name+" (ID: "+team.bucket.userId+")" : "❌ MISSING"}\n\n`;
+  } catch(e) { popup(report + "❌ Team Members error: "+e.message); return; }
+
+  if (!team.bucket) { popup(report+"❌ No Bucket role — add Regu Rai with Role=Bucket first."); return; }
+
+  // Diagnosis runs in the UI (no chunking), so cap it at 4.5 min to avoid the same silent kill
+  const deadline  = Date.now() + 270000;
+  const keepCount = getRNRKeep();
+  let totalRNR = 0, wouldMove = 0, incomplete = false;
+
+  for (const m of team.counsellors) {
+    try {
+      const leads  = fetchAllForUser(RNR_STATUS, m.userId, deadline);
+      const toMove = Math.max(0, leads.length - keepCount);
+      totalRNR += leads.length; wouldMove += toMove;
+    } catch(e) {
+      if (e.message === "TIME_BUDGET") { incomplete = true; break; }
+      popup("❌ Diagnosis error on " + m.name + ": " + e.message); return;
+    }
+  }
+
+  popup(
+    `🔍 DIAGNOSIS ${incomplete ? "PARTIAL (time limit)" : "COMPLETE"}\n\n`+
+    `Team counsellors  : ${team.counsellors.length}\n`+
+    `Bucket            : ${team.bucket?"✅ "+team.bucket.name:"❌ MISSING"}\n`+
+    `Total RNR leads   : ${totalRNR}${incomplete ? "+" : ""}\n`+
+    `Would sweep       : ${wouldMove}${incomplete ? "+" : ""}\n`
+  );
+}
